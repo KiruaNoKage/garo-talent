@@ -46,9 +46,10 @@ def phase():
  return 'unset' if s is None else 'waiting' if now<s else 'open' if now<s+DURATION else 'closed'
 class Handler(SimpleHTTPRequestHandler):
  def __init__(self,*a,**kw): super().__init__(*a,directory=str(ROOT/'public'),**kw)
- def send_json(self,data,status=200,token=None):
+ def send_json(self,data,status=200,token=None,clear_cookie=False):
   b=json.dumps(data,ensure_ascii=False).encode(); self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(b)))
   if token: self.send_header('Set-Cookie',f'talent={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000'+('; Secure' if os.getenv('COOKIE_SECURE')=='1' or DATABASE_URL else ''))
+  if clear_cookie: self.send_header('Set-Cookie','talent=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'+('; Secure' if os.getenv('COOKIE_SECURE')=='1' or DATABASE_URL else ''))
   self.end_headers(); self.wfile.write(b)
  def me(self,c):
   cookie=SimpleCookie(); cookie.load(self.headers.get('Cookie','')); t=cookie.get('talent'); return c.execute('SELECT * FROM people WHERE token=?',(t.value,)).fetchone() if t else None
@@ -72,6 +73,11 @@ class Handler(SimpleHTTPRequestHandler):
      if c.execute('SELECT COUNT(*) AS total FROM people WHERE role=?',(role,)).fetchone()["total"]>=(3 if role=='jury' else 8): return self.send_json({'error':'Toutes les places sont prises.'},409)
      if c.execute('SELECT 1 FROM people WHERE lower(discord)=lower(?)',(discord,)).fetchone(): return self.send_json({'error':'Ce pseudo Discord est déjà inscrit.'},409)
      token=secrets.token_urlsafe(32); c.execute('INSERT INTO people(name,discord,role,talent,token) VALUES(?,?,?,?,?)',(name,discord,role,talent if role=='participant' else '',token)); c.commit(); return self.send_json({'ok':True},token=token)
+    if self.path=='/api/unregister':
+     if not me: return self.send_json({'error':'Aucune inscription active.'},403)
+     if phase() in ('open','closed'): return self.send_json({'error':'Les désinscriptions sont terminées.'},409)
+     c.execute('DELETE FROM people WHERE id=? AND token=?',(me['id'],me['token']))
+     c.commit(); return self.send_json({'ok':True},clear_cookie=True)
     if self.path=='/api/vote':
      if not me or me['role']!='jury': return self.send_json({'error':'Vote réservé au jury.'},403)
      if phase()!='open': return self.send_json({'error':'Le vote est fermé.'},409)
