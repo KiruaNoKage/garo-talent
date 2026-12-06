@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 ROOT=Path(__file__).parent
 DB=ROOT/'talent.sqlite3'
 START=os.getenv('EVENT_START','')
+VOTE_DELAY=int(os.getenv('VOTE_DELAY_MINUTES','30'))*60
 DURATION=int(os.getenv('VOTE_MINUTES','120'))*60
 CHANNEL=os.getenv('TWITCH_CHANNEL','KiruaNoKage')
 def start(): return datetime.fromisoformat(START).timestamp() if START else None
@@ -43,7 +44,7 @@ with db() as c:
 print('Database: PostgreSQL' if DATABASE_URL else 'Database: SQLite', flush=True)
 def phase():
  s=start(); now=time.time()
- return 'unset' if s is None else 'waiting' if now<s else 'open' if now<s+DURATION else 'closed'
+ return 'unset' if s is None else 'waiting' if now<s else 'performance' if now<s+VOTE_DELAY else 'open' if now<s+DURATION else 'closed'
 class Handler(SimpleHTTPRequestHandler):
  def __init__(self,*a,**kw): super().__init__(*a,directory=str(ROOT/'public'),**kw)
  def send_json(self,data,status=200,token=None,clear_cookie=False):
@@ -56,9 +57,9 @@ class Handler(SimpleHTTPRequestHandler):
  def do_GET(self):
   if urlparse(self.path).path!='/api/state': return super().do_GET()
   with db() as c:
-   people=[dict(r) for r in c.execute('SELECT id,name,role,talent FROM people ORDER BY id')]; me=self.me(c); p=phase(); vote=c.execute('SELECT candidate FROM votes WHERE jury=?',(me['id'],)).fetchone() if me else None
+   people=[dict(r) for r in c.execute("SELECT id,name,role,talent FROM people WHERE role IN ('jury','participant') ORDER BY id")]; me=self.me(c); p=phase(); vote=c.execute('SELECT candidate FROM votes WHERE jury=?',(me['id'],)).fetchone() if me else None
    counts={str(r["candidate"]):r["total"] for r in c.execute('SELECT candidate,COUNT(*) AS total FROM votes GROUP BY candidate')} if p=='closed' else {}
-   self.send_json(dict(people=people,me=dict(id=me['id'],role=me['role'],name=me['name']) if me else None,voted=vote["candidate"] if vote else None,phase=p,start=start(),end=start()+DURATION if start() else None,counts=counts,channel=CHANNEL))
+   self.send_json(dict(people=people,me=dict(id=me['id'],role=me['role'],name=me['name']) if me else None,voted=vote["candidate"] if vote else None,phase=p,start=start(),voteStart=start()+VOTE_DELAY if start() else None,end=start()+DURATION if start() else None,counts=counts,channel=CHANNEL))
  def do_POST(self):
   try:
    n=int(self.headers.get('Content-Length','0')); assert 0<n<=8192
@@ -67,7 +68,7 @@ class Handler(SimpleHTTPRequestHandler):
     c.execute('BEGIN IMMEDIATE'); me=self.me(c)
     if self.path=='/api/register':
      if me: return self.send_json({'error':'Tu es déjà inscrit.'},409)
-     if phase() in ('open','closed'): return self.send_json({'error':'Les inscriptions sont terminées.'},409)
+     if phase() in ('performance','open','closed'): return self.send_json({'error':'Les inscriptions sont terminées.'},409)
      role=data.get('role'); name=str(data.get('name','')).strip(); discord=str(data.get('discord','')).strip(); talent=str(data.get('talent','')).strip()
      if role not in ('jury','participant') or not 2<=len(name)<=60 or not 2<=len(discord)<=60 or (role=='participant' and not 2<=len(talent)<=150): return self.send_json({'error':'Vérifie les champs.'},400)
      if c.execute('SELECT COUNT(*) AS total FROM people WHERE role=?',(role,)).fetchone()["total"]>=(3 if role=='jury' else 8): return self.send_json({'error':'Toutes les places sont prises.'},409)
@@ -75,16 +76,21 @@ class Handler(SimpleHTTPRequestHandler):
      token=secrets.token_urlsafe(32); c.execute('INSERT INTO people(name,discord,role,talent,token) VALUES(?,?,?,?,?)',(name,discord,role,talent if role=='participant' else '',token)); c.commit(); return self.send_json({'ok':True},token=token)
     if self.path=='/api/unregister':
      if not me: return self.send_json({'error':'Aucune inscription active.'},403)
-     if phase() in ('open','closed'): return self.send_json({'error':'Les désinscriptions sont terminées.'},409)
+     if phase() in ('performance','open','closed'): return self.send_json({'error':'Les désinscriptions sont terminées.'},409)
      c.execute('DELETE FROM people WHERE id=? AND token=?',(me['id'],me['token']))
      c.commit(); return self.send_json({'ok':True},clear_cookie=True)
     if self.path=='/api/vote':
-     if not me or me['role']!='jury': return self.send_json({'error':'Vote réservé au jury.'},403)
-     if phase()!='open': return self.send_json({'error':'Le vote est fermé.'},409)
+     if phase()!='open': return self.send_json({'error':'Les votes sont terminés.' if phase()=='closed' else 'Les votes ne sont pas encore ouverts.'},409)
+     if me and me['role']=='participant': return self.send_json({'error':'Les participants ne peuvent pas voter.'},403)
      candidate=data.get('candidate');
      if not isinstance(candidate,int) or not c.execute("SELECT 1 FROM people WHERE id=? AND role='participant'",(candidate,)).fetchone(): return self.send_json({'error':'Candidat invalide.'},400)
+     token=None
+     if not me:
+      token=secrets.token_urlsafe(32)
+      c.execute('INSERT INTO people(name,discord,role,talent,token) VALUES(?,?,?,?,?)',('Spectateur','spectateur-'+token,'member','',token))
+      me=c.execute('SELECT id,role FROM people WHERE token=?',(token,)).fetchone()
      if c.execute('SELECT 1 FROM votes WHERE jury=?',(me['id'],)).fetchone(): return self.send_json({'error':'Tu as déjà voté.'},409)
-     c.execute('INSERT INTO votes VALUES(?,?)',(me['id'],candidate)); c.commit(); return self.send_json({'ok':True})
+     c.execute('INSERT INTO votes VALUES(?,?)',(me['id'],candidate)); c.commit(); return self.send_json({'ok':True},token=token)
     return self.send_json({'error':'Introuvable.'},404)
   except (ValueError,TypeError,AssertionError): self.send_json({'error':'Requête invalide.'},400)
 if __name__=='__main__':
